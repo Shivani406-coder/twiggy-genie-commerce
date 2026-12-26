@@ -13,9 +13,15 @@ from .db import (
     login,
     public_user,
     user_by_token,
-    update_profile
+    update_profile,
+    connect
 )
 from . import service
+
+
+# --------------------------------------------------
+# APPLICATION STARTUP
+# --------------------------------------------------
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -38,6 +44,9 @@ app.add_middleware(
 )
 
 
+# --------------------------------------------------
+# AUTHENTICATION
+# --------------------------------------------------
 
 def current_user(
     authorization: str | None = Header(default=None)
@@ -59,7 +68,9 @@ def current_user(
     return u
 
 
-
+# --------------------------------------------------
+# REQUEST MODELS
+# --------------------------------------------------
 
 class Register(BaseModel):
     email: str
@@ -98,6 +109,11 @@ class OrderConfirm(BaseModel):
 class Chat(BaseModel):
     message: str
 
+
+# --------------------------------------------------
+# HEALTH CHECK
+# --------------------------------------------------
+
 @app.get("/api/health")
 def health():
     return {
@@ -110,7 +126,9 @@ def health():
     }
 
 
-
+# --------------------------------------------------
+# REGISTER
+# --------------------------------------------------
 
 @app.post("/api/auth/register")
 def register(x: Register):
@@ -136,7 +154,9 @@ def register(x: Register):
         )
 
 
-
+# --------------------------------------------------
+# LOGIN
+# --------------------------------------------------
 
 @app.post("/api/auth/login")
 def signin(x: Login):
@@ -155,7 +175,9 @@ def signin(x: Login):
     }
 
 
-
+# --------------------------------------------------
+# USER PROFILE
+# --------------------------------------------------
 
 @app.get("/api/me")
 def me(u=Depends(current_user)):
@@ -176,7 +198,9 @@ def profile(x: Profile, u=Depends(current_user)):
     )
 
 
-
+# --------------------------------------------------
+# RESTAURANTS
+# --------------------------------------------------
 
 @app.get("/api/restaurants")
 def restaurants(
@@ -195,7 +219,9 @@ def restaurants(
     )
 
 
-
+# --------------------------------------------------
+# MENU
+# --------------------------------------------------
 
 @app.get("/api/menu/{restaurant_id}")
 def menu(restaurant_id: str, u=Depends(current_user)):
@@ -210,14 +236,18 @@ def menu(restaurant_id: str, u=Depends(current_user)):
         )
 
 
-
+# --------------------------------------------------
+# CART - VIEW
+# --------------------------------------------------
 
 @app.get("/api/cart")
 def get_cart(u=Depends(current_user)):
     return service.cart(u["id"])
 
 
-
+# --------------------------------------------------
+# CART - ADD ITEM
+# --------------------------------------------------
 
 @app.post("/api/cart/items")
 def add_item(
@@ -239,7 +269,9 @@ def add_item(
         )
 
 
-
+# --------------------------------------------------
+# CART - DELETE ITEM
+# --------------------------------------------------
 
 @app.delete("/api/cart/items/{dish_id}")
 def remove_item(
@@ -260,6 +292,9 @@ def remove_item(
         )
 
 
+# --------------------------------------------------
+# ORDER PREVIEW
+# --------------------------------------------------
 
 @app.post("/api/orders/preview")
 def preview(u=Depends(current_user)):
@@ -274,6 +309,9 @@ def preview(u=Depends(current_user)):
         )
 
 
+# --------------------------------------------------
+# PLACE ORDER
+# --------------------------------------------------
 
 @app.post("/api/orders/place")
 def place(
@@ -294,7 +332,9 @@ def place(
         )
 
 
-
+# --------------------------------------------------
+# TRACK ORDER
+# --------------------------------------------------
 
 @app.get("/api/orders/{order_id}")
 def track(
@@ -315,7 +355,9 @@ def track(
         )
 
 
-
+# --------------------------------------------------
+# CANCEL ORDER
+# --------------------------------------------------
 
 @app.post("/api/orders/{order_id}/cancel")
 def cancel(
@@ -336,22 +378,76 @@ def cancel(
         )
 
 
-
+# --------------------------------------------------
+# AI CHAT ASSISTANT
+# --------------------------------------------------
 
 def agent_reply(uid, message):
 
-    m = message.lower()
+    m = message.lower().strip()
     trace = []
-
     u = service.get_user(uid)
 
-    # Track latest order
-    if any(
-        x in m
-        for x in ["track", "where is my order", "order status"]
-    ):
+    # 1. Detect explicit add-to-cart requests.
 
-        from .db import connect
+    add_intent = bool(
+        re.search(r"\badd\b.*\bto\s+(?:the\s+)?cart\b", m)
+    ) or any(
+        phrase in m
+        for phrase in [
+            "add it",
+            "add this",
+            "put in cart",
+            "add item"
+        ]
+    )
+
+    # 2. Preview order BEFORE restaurant search.
+
+    if any(x in m for x in [
+        "preview my order",
+        "preview order",
+        "order preview",
+        "review my order"
+    ]):
+
+        result = service.preview_order(uid)
+
+        trace.append({
+            "tool": "preview_order",
+            "result": result
+        })
+
+        cart_data = result["cart"]
+
+        lines = ["Here is your order preview:"]
+
+        for item in cart_data["items"]:
+            lines.append(
+                f"{item['name']} x {item['quantity']} "
+                f"— ₹{item['line_total']}"
+            )
+
+        lines.append(f"Total: ₹{cart_data['total']}")
+        lines.append("")
+        lines.append(
+            "Your order has NOT been placed yet. "
+            "Please confirm separately to place it."
+        )
+
+        return {
+            "reply": "\n".join(lines),
+            "preview": result,
+            "trace": trace
+        }
+
+    # 3. Track latest order.
+
+    if any(x in m for x in [
+        "track",
+        "where is my order",
+        "order status"
+    ]):
 
         c = connect()
 
@@ -382,15 +478,16 @@ def agent_reply(uid, message):
 
         return {
             "reply": (
-                f"Your order {result['order_id']} "
-                f"is {result['status']}. "
-                f"Estimated time: {result['eta_minutes']} minutes."
+                f"Your order {result['order_id']} is "
+                f"{result['status']}. Estimated time: "
+                f"{result['eta_minutes']} minutes."
             ),
             "trace": trace
         }
 
-    # View cart
-    if "cart" in m or "basket" in m:
+    # 4. View cart, unless the user is adding an item.
+
+    if ("cart" in m or "basket" in m) and not add_intent:
 
         result = service.cart(uid)
 
@@ -408,7 +505,8 @@ def agent_reply(uid, message):
             "trace": trace
         }
 
-   
+    # 5. Detect filters.
+
     cuisine = next(
         (
             x for x in [
@@ -459,79 +557,156 @@ def agent_reply(uid, message):
             "trace": trace
         }
 
-    
-    if any(
-        k in m
-        for k in [
-            "order",
-            "get me",
-            "i want",
-            "find",
-            "suggest",
-            "recommend",
-            "food",
-            "lunch",
-            "dinner"
-        ]
-    ):
+    # 6. Extract requested dish name.
 
-        chosen = results[0]
+    requested_text = m
 
-        menu = service.get_menu(
+    if add_intent:
+        match = re.search(
+            r"\badd\b(.*?)\bto\s+(?:the\s+)?cart\b",
+            m
+        )
+
+        if match:
+            requested_text = match.group(1).strip()
+
+    stop_words = {
+        "add", "to", "cart", "the", "a", "an",
+        "please", "i", "want", "get", "me",
+        "find", "show", "suggest", "recommend",
+        "food", "order", "one", "some"
+    }
+
+    requested_words = set(
+        re.findall(r"[a-z]+", requested_text)
+    )
+
+    requested_words -= stop_words
+
+    # 7. Search menus.
+
+    candidates = []
+
+    for restaurant in results:
+
+        menu_data = service.get_menu(
             uid,
-            chosen["id"]
+            restaurant["id"]
         )
 
         trace.append({
             "tool": "get_menu",
-            "result": {
-                "restaurant": menu["restaurant"],
-                "dish_count": len(menu["dishes"])
-            }
+            "restaurant": restaurant["name"],
+            "dish_count": len(menu_data["dishes"])
         })
 
-        dishes = [
-            d for d in menu["dishes"]
-            if service._allowed(d, u)
-            and (
-                not budget
-                or d["price"] <= int(budget.group(1))
+        restaurant_words = set(
+            re.findall(
+                r"[a-z]+",
+                restaurant["name"].lower()
             )
-        ]
+        )
 
-        if "spicy" in m:
-            dishes = [
-                d for d in dishes
-                if d["spice_level"] >= 3
-            ]
+        dish_request_words = requested_words - restaurant_words
 
-        if "jain" in m:
-            dishes = [
-                d for d in dishes
-                if d["jain_friendly"]
-            ]
+        for dish in menu_data["dishes"]:
 
-        if not dishes:
+            if not service._allowed(dish, u):
+                continue
+
+            if budget and dish["price"] > int(budget.group(1)):
+                continue
+
+            if "spicy" in m and dish["spice_level"] < 3:
+                continue
+
+            if "jain" in m and not dish["jain_friendly"]:
+                continue
+
+            dish_words = set(
+                re.findall(
+                    r"[a-z]+",
+                    dish["name"].lower()
+                )
+            )
+
+            matched = dish_request_words & dish_words
+
+            candidates.append({
+                "dish": dish,
+                "restaurant": restaurant,
+                "matched": len(matched),
+                "matched_words": matched
+            })
+
+    if not candidates:
+        return {
+            "reply": (
+                "I couldn't find a dish matching your request "
+                "that satisfies your dietary, allergen and budget rules."
+            ),
+            "trace": trace
+        }
+
+    # 8. Add item only when explicitly requested.
+
+    if add_intent:
+
+        if not requested_words:
+            return {
+                "reply": "Please tell me the dish name you want to add.",
+                "trace": trace
+            }
+
+        candidates.sort(
+            key=lambda x: (
+                -x["matched"],
+                -x["dish"]["rating"],
+                x["dish"]["price"]
+            )
+        )
+
+        best = candidates[0]
+
+        if best["matched"] == 0:
             return {
                 "reply": (
-                    "I found a restaurant, but no dish satisfies "
-                    "your dietary, allergen and budget rules."
+                    "I couldn't identify that exact dish. "
+                    "Please check the dish name and try again."
                 ),
                 "trace": trace
             }
 
-        d = sorted(
-            dishes,
-            key=lambda x: (-x["rating"], x["price"])
-        )[0]
+        tied = [
+            x for x in candidates
+            if x["matched"] == best["matched"]
+            and x["dish"]["name"].lower()
+            == best["dish"]["name"].lower()
+            and x["restaurant"]["name"]
+            != best["restaurant"]["name"]
+        ]
 
-        service.add_to_cart(
+        if tied:
+
+            choices = [
+                f"{x['dish']['name']} — {x['restaurant']['name']}"
+                for x in [best] + tied
+            ]
+
+            return {
+                "reply": (
+                    "I found this dish at more than one restaurant. "
+                    "Please specify which one: "
+                    + "; ".join(choices)
+                ),
+                "trace": trace
+            }
+
+        current = service.add_to_cart(
             uid,
-            d["id"],
+            best["dish"]["id"],
             1
         )
-
-        current = service.cart(uid)
 
         trace.append({
             "tool": "add_to_cart",
@@ -540,25 +715,55 @@ def agent_reply(uid, message):
 
         return {
             "reply": (
-                f"I added {d['name']} from {chosen['name']} "
-                f"to your cart for ₹{d['price']}. "
-                f"Your cart total is ₹{current['total']}. "
-                "Say 'show cart' to review it."
+                f"I added {best['dish']['name']} from "
+                f"{best['restaurant']['name']} to your cart "
+                f"for ₹{best['dish']['price']}. "
+                f"Your cart total is ₹{current['total']}."
             ),
             "cart": current,
             "trace": trace
         }
 
+    # 9. Recommendations do NOT add anything to cart.
+
+    candidates.sort(
+        key=lambda x: (
+            -x["matched"],
+            -x["dish"]["rating"],
+            x["dish"]["price"]
+        )
+    )
+
+    top = candidates[:5]
+
+    lines = ["Here are some matching dishes:"]
+
+    for item in top:
+
+        dish = item["dish"]
+        restaurant = item["restaurant"]
+
+        lines.append(
+            f"{dish['name']} — {restaurant['name']} "
+            f"— ₹{dish['price']} "
+            f"(Rating: {dish['rating']})"
+        )
+
+    lines.append("")
+    lines.append(
+        "To add one, type: Add [dish name] to cart."
+    )
+
     return {
-        "reply": (
-            f"I found {len(results)} open restaurant(s) "
-            f"in {u['city']}. Tell me a cuisine, dish, or budget "
-            "to narrow the choices."
-        ),
-        "restaurants": results[:8],
+        "reply": "\n".join(lines),
+        "recommendations": top,
         "trace": trace
     }
 
+
+# --------------------------------------------------
+# CHAT API
+# --------------------------------------------------
 
 @app.post("/api/chat")
 def chat(
@@ -579,7 +784,9 @@ def chat(
         )
 
 
-
+# --------------------------------------------------
+# SERVE WEBSITE
+# --------------------------------------------------
 
 app.mount(
     "/",
